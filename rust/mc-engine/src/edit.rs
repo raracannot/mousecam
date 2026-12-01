@@ -15,6 +15,7 @@ pub struct RenderOpts {
     pub follow: f32,
     pub look: f32,
     pub aspect: i32,
+    pub custom_aspect: Option<[f64; 2]>,
     pub width: i32,
     pub fps: i32,
     /// dead zone in percent of the viewport width; -1 keeps meta.json's value
@@ -36,6 +37,7 @@ impl Default for RenderOpts {
             follow: -1.0,
             look: -1.0,
             aspect: -1,
+            custom_aspect: None,
             width: -1,
             fps: -1,
             dz: -1.0,
@@ -46,7 +48,19 @@ impl Default for RenderOpts {
 }
 
 impl RenderOpts {
-    pub fn apply(&self, s: &mut Settings) {
+    pub fn apply(&self, s: &mut Settings) -> Result<(), String> {
+        // A custom override is one complete pair; never combine two layers.
+        if self.aspect == crate::settings::CUSTOM_ASPECT as i32 {
+            let pair = self.custom_aspect.ok_or("自定义比例缺少宽和高")?;
+            if pair.iter().any(|v| !v.is_finite() || *v <= 0.0) {
+                return Err("自定义比例的宽和高必须是有限正数".into());
+            }
+            s.custom_aspect = pair;
+        } else if let Some(pair) = self.custom_aspect {
+            if pair.iter().all(|v| v.is_finite() && *v > 0.0) {
+                s.custom_aspect = pair;
+            }
+        }
         if self.zoom > 0.0 {
             s.zoom = self.zoom;
         }
@@ -68,7 +82,10 @@ impl RenderOpts {
         if self.look >= 0.0 {
             s.lookahead_ms = self.look;
         }
-        if self.aspect >= 0 && (self.aspect as usize) < crate::settings::ASPECTS.len() {
+        if self.aspect >= 0 {
+            if self.aspect as usize > crate::settings::CUSTOM_ASPECT {
+                return Err("未知画面比例".into());
+            }
             s.aspect_idx = self.aspect as usize;
         }
         if self.width > 0 {
@@ -86,6 +103,7 @@ impl RenderOpts {
         if self.clk >= 0 {
             s.click_ring = self.clk != 0;
         }
+        Ok(())
     }
 }
 
@@ -102,10 +120,18 @@ pub struct SpeedRegion {
     pub speed: f64,
 }
 
+/// One region's factor, as the picker offers it.
 pub const SPEED_MIN: f64 = 0.25;
 pub const SPEED_MAX: f64 = 4.0;
 
-/// Sorts, clamps and drops overlapping ranges: the last one dragged wins.
+/// What stacked regions may multiply out to. Wider than a single region so
+/// putting 2× on top of an already 2× span really is 4×; beyond this the frame
+/// map repeats or skips so much that the result stops reading as motion.
+pub const SPEED_EFFECTIVE_MIN: f64 = 0.1;
+pub const SPEED_EFFECTIVE_MAX: f64 = 8.0;
+
+/// Sorts and clamps. Overlaps are allowed and multiply, so a region laid over
+/// an already-sped span speeds it up further instead of replacing it.
 pub fn normalize_speeds(list: &mut Vec<SpeedRegion>) {
     list.retain(|s| s.b - s.a > 1e-6 && s.speed.is_finite());
     for s in list.iter_mut() {
@@ -113,29 +139,18 @@ pub fn normalize_speeds(list: &mut Vec<SpeedRegion>) {
         s.a = s.a.max(0.0);
     }
     list.sort_by(|x, y| x.a.partial_cmp(&y.a).unwrap_or(std::cmp::Ordering::Equal));
-    let mut merged: Vec<SpeedRegion> = Vec::with_capacity(list.len());
-    for s in list.drain(..) {
-        let overlap_end = merged.last().map_or(f64::NEG_INFINITY, |p| p.b);
-        if s.a < overlap_end - 1e-9 {
-            // older region keeps its span; the newcomer takes over after it
-            if s.b > overlap_end {
-                merged.push(SpeedRegion { a: overlap_end, b: s.b, speed: s.speed });
-            }
-        } else {
-            merged.push(s);
-        }
-    }
-    *list = merged;
 }
 
-/// The playback speed at source time `t`, 1.0 outside every region.
+/// The playback speed at source time `t`: the product of every region covering
+/// it, clamped to what the codecs can express. `1.0` outside every region.
 pub fn speed_at(speeds: &[SpeedRegion], t: f64) -> f64 {
+    let mut v = 1.0f64;
     for s in speeds {
         if t >= s.a && t < s.b {
-            return s.speed;
+            v *= s.speed;
         }
     }
-    1.0
+    v.clamp(SPEED_EFFECTIVE_MIN, SPEED_EFFECTIVE_MAX)
 }
 
 /// Splits `[a, b]` wherever a speed region boundary falls inside it, so each
@@ -312,6 +327,14 @@ pub fn parse_edit(text: &str) -> EditList {
             "follow" => e.cam.follow = rest.parse().unwrap_or(e.cam.follow),
             "look" => e.cam.look = rest.parse().unwrap_or(e.cam.look),
             "aspect" => e.cam.aspect = rest.parse().unwrap_or(e.cam.aspect),
+            "aspect_custom" => {
+                let v: Vec<_> = rest.split_whitespace().collect();
+                e.cam.custom_aspect = Some(if v.len() == 2 {
+                    [v[0].parse().unwrap_or(f64::NAN), v[1].parse().unwrap_or(f64::NAN)]
+                } else {
+                    [f64::NAN; 2]
+                });
+            }
             "width" => e.cam.width = rest.parse().unwrap_or(e.cam.width),
             "fps" => e.cam.fps = rest.parse().unwrap_or(e.cam.fps),
             "dz" => e.cam.dz = rest.parse().unwrap_or(e.cam.dz),
@@ -471,6 +494,33 @@ pub fn build_frame_map(frame_count: i32, fps: i32, edit: &EditList) -> Vec<i32> 
 }
 
 #[cfg(test)]
+mod aspect_tests {
+    use super::*;
+    use crate::settings::CUSTOM_ASPECT;
+
+    #[test]
+    fn custom_pair_is_atomic_and_presets_override_it() {
+        let mut s = Settings::default();
+        parse_edit("aspect 6\naspect_custom 2.39 1\nwidth 1080").cam.apply(&mut s).unwrap();
+        assert_eq!(s.aspect_idx, CUSTOM_ASPECT);
+        assert_eq!(s.custom_aspect, [2.39, 1.0]);
+        assert_eq!(s.output_size().unwrap(), (1080, 452));
+        parse_edit("width 1920\ntrim 0 1").cam.apply(&mut s).unwrap();
+        assert_eq!(s.custom_aspect, [2.39, 1.0]);
+        assert_eq!(s.output_size().unwrap(), (1920, 802));
+        for text in ["aspect 6", "aspect 6\naspect_custom 4", "aspect 6\naspect_custom 0 1",
+            "aspect 6\naspect_custom -1 2", "aspect 6\naspect_custom NaN 1",
+            "aspect 6\naspect_custom 1 inf", "aspect 6\naspect_custom 1 2 3"]
+        {
+            assert!(parse_edit(text).cam.apply(&mut s).is_err(), "{text}");
+        }
+        parse_edit("aspect 0\naspect_custom bad pair").cam.apply(&mut s).unwrap();
+        assert_eq!(s.aspect_idx, 0);
+        assert_eq!(s.output_size().unwrap(), (1920, 1080));
+    }
+}
+
+#[cfg(test)]
 mod resample_tests {
     use super::*;
 
@@ -595,14 +645,45 @@ mod speed_tests {
         assert!(*m.last().unwrap() <= 119);
     }
 
-    /// Overlapping regions are trimmed so the list stays sane.
+    /// Overlapping regions survive normalisation; they stack rather than
+    /// truncate, so a span can be sped up again without redrawing everything.
     #[test]
-    fn normalize_drops_the_overlap() {
+    fn normalize_keeps_the_overlap() {
         let mut v = vec![region(0.0, 5.0, 2.0), region(3.0, 8.0, 4.0)];
         normalize_speeds(&mut v);
         assert_eq!(v.len(), 2);
-        assert!((v[1].a - 5.0).abs() < 1e-9);
-        assert!((v[1].b - 8.0).abs() < 1e-9);
+        assert!((v[0].a - 0.0).abs() < 1e-9 && (v[0].b - 5.0).abs() < 1e-9);
+        assert!((v[1].a - 3.0).abs() < 1e-9 && (v[1].b - 8.0).abs() < 1e-9);
+    }
+
+    /// Two regions over one moment multiply: 2x on top of an already 2x span is
+    /// 4x, which is the whole point of stacking.
+    #[test]
+    fn stacked_regions_multiply() {
+        let sp = [region(0.0, 10.0, 2.0), region(4.0, 6.0, 2.0)];
+        assert!((speed_at(&sp, 1.0) - 2.0).abs() < 1e-9);
+        assert!((speed_at(&sp, 5.0) - 4.0).abs() < 1e-9);
+        assert!((speed_at(&sp, 9.0) - 2.0).abs() < 1e-9);
+        assert!((speed_at(&sp, 11.0) - 1.0).abs() < 1e-9);
+
+        // 20 s kept: 4 s at 2x, 2 s at 4x, 4 s at 2x... => 2+0.5+2+... measured
+        let segs = segs(&[(0.0, 10.0)]);
+        let want = 4.0 / 2.0 + 2.0 / 4.0 + 4.0 / 2.0;
+        assert!((output_duration(&segs, &sp) - want).abs() < 1e-9);
+    }
+
+    /// Stacking past what the frame map can express is clamped, not ignored.
+    #[test]
+    fn stacked_speed_is_clamped() {
+        let sp = [
+            region(0.0, 2.0, 4.0),
+            region(0.0, 2.0, 4.0),
+            region(0.0, 2.0, 4.0),
+        ];
+        assert!((speed_at(&sp, 1.0) - SPEED_EFFECTIVE_MAX).abs() < 1e-9);
+
+        let sp = [region(0.0, 2.0, 0.25), region(0.0, 2.0, 0.25), region(0.0, 2.0, 0.25)];
+        assert!((speed_at(&sp, 1.0) - SPEED_EFFECTIVE_MIN).abs() < 1e-9);
     }
 
     /// Parsing round-trips the line the UI writes.
